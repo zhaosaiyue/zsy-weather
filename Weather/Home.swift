@@ -23,6 +23,12 @@ struct Home: View {
     @Environment(\.scenePhase) private var phase
     @State private var cities = false
     @State private var warnings = false
+    @State private var swipedCity: UUID?
+
+    private var switching: Bool {
+        swipedCity != nil && swipedCity == model.prefs.selected
+    }
+
     @ScaledMetric private var degreeSize: CGFloat = 90
 
     var body: some View {
@@ -43,7 +49,7 @@ struct Home: View {
                             Link("天气数据 · 和风天气", destination: URL(string: "https://www.qweather.com/")!)
                             ForEach(model.snapshot.credits, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
                         }
-                    } else if !model.loading && !model.locating && (preview || model.service.client.configured) {
+                    } else if !switching && !model.loading && !model.locating && (preview || model.service.client.configured) {
                         ContentUnavailableView {
                             Label("暂无天气数据", systemImage: "cloud.sun")
                         } description: {
@@ -66,14 +72,31 @@ struct Home: View {
                 if !preview && phase == .active { model.refreshIfDue(at: tick) }
             }
         }
+        // 有缓存时也给出短暂反馈。加载中或再次滑动时，SwiftUI 会取消上一次收尾任务。
+        .task(id: model.loading || model.locating ? nil : swipedCity) {
+            guard let id = swipedCity, !model.loading, !model.locating else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, swipedCity == id, !model.loading, !model.locating else { return }
+            swipedCity = nil
+        }
+        .onChange(of: model.prefs.selected) { _, id in
+            if id != swipedCity { swipedCity = nil }
+        }
         .onChange(of: phase, initial: true) { _, state in if !preview && state == .active { model.resume() } }
     }
 
     private var controls: some View {
         HStack {
             Button { cities = true } label: {
-                Label(preview ? "北京 · 预览" : model.city?.label ?? "选择城市",
-                      systemImage: model.city?.located == true ? "location.fill" : "list.bullet")
+                Label {
+                    Text(preview ? "北京 · 预览" : model.city?.label ?? "选择城市")
+                } icon: {
+                    if switching && !model.snapshot.entries.isEmpty {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在切换城市")
+                    } else {
+                        Image(systemName: model.city?.located == true ? "location.fill" : "list.bullet")
+                    }
+                }
                     .font(.headline).multilineTextAlignment(.leading)
             }
             Spacer()
@@ -87,8 +110,11 @@ struct Home: View {
     @ViewBuilder private var notices: some View {
         if !preview && !model.service.client.configured {
             Text(WeatherError.config.localizedDescription).font(.callout).panel()
-        } else if model.snapshot.entries.isEmpty && (model.loading || model.locating) {
+        } else if model.snapshot.entries.isEmpty && (switching || model.loading || model.locating) {
             ProgressView(model.locating ? "正在定位" : "更新天气")
+                .frame(maxWidth: .infinity, minHeight: 120)
+                .contentShape(Rectangle())
+                .simultaneousGesture(citySwipe)
         }
         if let message = model.message { Text(message).font(.callout).panel() }
         if !model.failures.isEmpty {
@@ -116,7 +142,9 @@ struct Home: View {
                   let index = model.prefs.cities.firstIndex(where: { $0.id == model.prefs.selected }) else { return }
             let next = index + (delta.width < 0 ? 1 : -1)
             guard model.prefs.cities.indices.contains(next) else { return }
-            model.select(model.prefs.cities[next].id)
+            let id = model.prefs.cities[next].id
+            swipedCity = id
+            model.select(id)
         }
     }
 
